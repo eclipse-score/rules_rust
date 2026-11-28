@@ -560,6 +560,7 @@ def _generate_hub_and_spokes(
         lockfile,
         skip_cargo_lockfile_overwrite,
         strip_internal_dependencies_from_cargo_lockfile,
+        is_root,
         cargo_lockfile = None,
         manifests = {},
         packages = {}):
@@ -581,6 +582,8 @@ def _generate_hub_and_spokes(
             Bazel only requires external dependencies to be present in the lockfile.
             By removing internal dependencies, the lockfile changes less frequently which reduces merge conflicts
             in other lockfiles where the cargo lockfile's sha is stored.
+        is_root (bool): Whether the module owning this extension call is the root module.
+            A lockfile of a non-root module is trusted without a digest check.
         cargo_lockfile (path): Path to Cargo.lock, if we have one.
         manifests (dict): The set of Cargo.toml manifests that apply to this closure, if any, keyed by path.
         packages (dict): The set of extra cargo crate tags that apply to this closure, if any, keyed by package name.
@@ -624,15 +627,25 @@ def _generate_hub_and_spokes(
     # TODO: Repins should never be allowed if the lockfile is not within
     # https://github.com/bazelbuild/rules_rust/issues/1738
 
-    # Determine whether or not to repin dependencies
-    repin = not lockfile or determine_repin(
-        repository_ctx = module_ctx,
-        repository_name = cfg.name,
-        cargo_bazel_fn = cargo_bazel_fn,
-        lockfile_path = lockfile,
-        config = config_file,
-        splicing_manifest = splicing_manifest,
-    )
+    # Determine whether or not to repin dependencies. A lockfile shipped by a
+    # non-root module is trusted as-is: its digest covers the cargo-bazel,
+    # cargo and rustc versions and the canonical manifest labels, which
+    # legitimately differ between the producer and the consumer.
+    # Partial backport of upstream bazelbuild/rules_rust#4109 (2f690546,
+    # released in 0.71.1). Upstream also fails for non-root modules without
+    # a lockfile; that part is left out so they still repin and existing
+    # consumers keep working.
+    if lockfile and not is_root:
+        repin = False
+    else:
+        repin = not lockfile or determine_repin(
+            repository_ctx = module_ctx,
+            repository_name = cfg.name,
+            cargo_bazel_fn = cargo_bazel_fn,
+            lockfile_path = lockfile,
+            config = config_file,
+            splicing_manifest = splicing_manifest,
+        )
 
     # The workspace root when one is explicitly provided.
     nonhermetic_root_bazel_workspace_dir = module_ctx.path(Label("@@//:MODULE.bazel")).dirname
@@ -1177,6 +1190,7 @@ def _crate_impl(module_ctx):
                 packages = packages,
                 skip_cargo_lockfile_overwrite = cfg.skip_cargo_lockfile_overwrite,
                 strip_internal_dependencies_from_cargo_lockfile = cfg.strip_internal_dependencies_from_cargo_lockfile,
+                is_root = mod.is_root,
             )
 
     metadata_kwargs = {}
