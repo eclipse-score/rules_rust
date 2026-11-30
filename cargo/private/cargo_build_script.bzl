@@ -256,6 +256,33 @@ def _pwd_flags_imacros(args):
 def _pwd_flags(args):
     return _pwd_flags_imacros(_pwd_flags_fsanitize_ignorelist(_pwd_flags_isystem(_pwd_flags_bindir(_pwd_flags_sysroot(args)))))
 
+_PROC_SELF_CWD = "/proc/self/cwd"
+
+def _pwd_proc_self_cwd_env(env):
+    """Replace a leading `/proc/self/cwd` in each `:`-separated path of the env values with ${pwd}.
+
+    C/C++ toolchains may use `/proc/self/cwd` to name the execroot in action env
+    vars (for example `QNX_HOST` and `QNX_TARGET` for the QNX SDP compiler).
+    That only holds while the cwd is the execroot, but build scripts run in
+    CARGO_MANIFEST_DIR and tools such as CMake change directory again, so the
+    runner substitutes the absolute exec root instead.
+
+    Args:
+        env (dict): Environment variables from the cc toolchain.
+
+    Returns:
+        dict: The environment with `/proc/self/cwd` prefixes replaced.
+    """
+    res = {}
+    for key, value in env.items():
+        entries = []
+        for entry in value.split(":"):
+            if entry == _PROC_SELF_CWD or entry.startswith(_PROC_SELF_CWD + "/"):
+                entry = "${pwd}" + entry[len(_PROC_SELF_CWD):]
+            entries.append(entry)
+        res[key] = ":".join(entries)
+    return res
+
 def _feature_enabled(ctx, feature_name, default = False):
     """Check if a feature is enabled.
 
@@ -436,7 +463,7 @@ def _cargo_build_script_impl(ctx):
     # We hope that the linker env is sufficient for the whole cc_toolchain.
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
     linker, _, link_args, linker_env = get_linker_and_args(ctx, "bin", toolchain, cc_toolchain, feature_configuration, None)
-    env.update(**linker_env)
+    env.update(**_pwd_proc_self_cwd_env(linker_env))
     env["LD"] = linker
     env["LDFLAGS"] = " ".join(_pwd_flags(link_args))
 
