@@ -9,7 +9,7 @@ To verify the processed cargo cc_args, we use cc_args_and_env_analysis_test().
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load("@rules_cc//cc:action_names.bzl", "ACTION_NAMES", "ACTION_NAME_GROUPS")
-load("@rules_cc//cc:cc_toolchain_config_lib.bzl", "action_config", "feature", "flag_group", "flag_set", "tool", "tool_path")
+load("@rules_cc//cc:cc_toolchain_config_lib.bzl", "action_config", "env_entry", "env_set", "feature", "flag_group", "flag_set", "tool", "tool_path")
 load("@rules_cc//cc:defs.bzl", "cc_toolchain")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("//cargo:defs.bzl", "cargo_build_script")
@@ -35,6 +35,19 @@ def _test_cc_config_impl(ctx):
                     ]),
                 ),
             ],
+        ),
+        feature(
+            name = "default_link_env",
+            enabled = True,
+            env_sets = [
+                env_set(
+                    actions = ACTION_NAME_GROUPS.all_cc_link_actions,
+                    env_entries = [
+                        env_entry(key = key, value = value)
+                        for key, value in ctx.attr.extra_link_env.items()
+                    ],
+                ),
+            ] if ctx.attr.extra_link_env else [],
         ),
         feature(
             name = "default_cpp_flags",
@@ -155,6 +168,7 @@ test_cc_config = rule(
         "extra_ar_flags": attr.string_list(),
         "extra_cc_compile_flags": attr.string_list(),
         "extra_cxx_compile_flags": attr.string_list(),
+        "extra_link_env": attr.string_dict(),
         "legacy_cc_toolchain": attr.bool(default = False),
     },
     provides = [CcToolchainConfigInfo],
@@ -240,6 +254,15 @@ def _cc_args_and_env_analysis_test_impl(ctx):
         "set up by most Bazel C/C++ toolchains is extremely error-prone.",
     )
 
+    for env_var, expected_value in ctx.attr.expected_env.items():
+        actual_value = cargo_action.env.get(env_var)
+        asserts.equals(
+            env,
+            expected_value,
+            actual_value,
+            "error: expected {} '{}' but got '{}'".format(env_var, expected_value, actual_value),
+        )
+
     return analysistest.end(env)
 
 cc_args_and_env_analysis_test = analysistest.make(
@@ -248,6 +271,7 @@ cc_args_and_env_analysis_test = analysistest.make(
     attrs = {
         "expected_cflags": attr.string_list(default = ["-Wall"]),
         "expected_cxxflags": attr.string_list(default = ["-fno-rtti"]),
+        "expected_env": attr.string_dict(),
         "legacy_cc_toolchain": attr.bool(default = False),
     },
 )
@@ -258,6 +282,7 @@ def cargo_build_script_with_extra_cc_compile_flags(
         extra_cc_compile_flags = ["-Wall"],
         extra_cxx_compile_flags = ["-fno-rtti"],
         extra_ar_flags = ["-x"],
+        extra_link_env = {},
         legacy_cc_toolchain = False):
     """Produces a test cargo_build_script target that's set up to use a custom cc_toolchain with the extra_cc_compile_flags.
 
@@ -272,6 +297,7 @@ def cargo_build_script_with_extra_cc_compile_flags(
       extra_cc_compile_flags: Extra C/C++ args for the cc_toolchain.
       extra_cxx_compile_flags: Extra C++-specific args for the cc_toolchain.
       extra_ar_flags: Extra archiver args for the cc_toolchain.
+      extra_link_env: Environment variables the cc_toolchain sets for link actions.
       legacy_cc_toolchain: Enables legacy tool_path configuration of the cc
         cc toolchain.
     """
@@ -281,6 +307,7 @@ def cargo_build_script_with_extra_cc_compile_flags(
         extra_cc_compile_flags = extra_cc_compile_flags,
         extra_cxx_compile_flags = extra_cxx_compile_flags,
         extra_ar_flags = extra_ar_flags,
+        extra_link_env = extra_link_env,
         legacy_cc_toolchain = legacy_cc_toolchain,
     )
     cc_toolchain(
@@ -366,6 +393,27 @@ def isystem_absolute_test(name):
         name = name,
         target_under_test = "%s/cargo_build_script" % name,
         expected_cflags = ["-isystem", "/test/absolute/path"],
+    )
+
+def proc_self_cwd_env_test(name):
+    cargo_build_script_with_extra_cc_compile_flags(
+        name = "%s/cargo_build_script" % name,
+        extra_link_env = {
+            "TEST_ABSOLUTE": "/test/absolute/sdk",
+            "TEST_LIST": "/proc/self/cwd/a:/usr/lib:/proc/self/cwd",
+            "TEST_NOT_A_PREFIX": "/proc/self/cwdx/sdk:/test/proc/self/cwd/sdk",
+            "TEST_SDK": "/proc/self/cwd/test/sdk/host",
+        },
+    )
+    cc_args_and_env_analysis_test(
+        name = name,
+        target_under_test = "%s/cargo_build_script" % name,
+        expected_env = {
+            "TEST_ABSOLUTE": "/test/absolute/sdk",
+            "TEST_LIST": "${pwd}/a:/usr/lib:${pwd}",
+            "TEST_NOT_A_PREFIX": "/proc/self/cwdx/sdk:/test/proc/self/cwd/sdk",
+            "TEST_SDK": "${pwd}/test/sdk/host",
+        },
     )
 
 def imacros_relative_test(name):
