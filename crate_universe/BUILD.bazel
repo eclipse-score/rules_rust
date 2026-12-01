@@ -44,7 +44,10 @@ filegroup(
         "src/**/*.j2",
         "src/**/*.sh",
         "src/**/*.bat",
-    ]),
+    ]) + [
+        # The SPDX license kinds `cargo-bazel` may name, see `src/rendering.rs`.
+        "//crate_universe/private/spdx:kinds.bzl",
+    ],
 )
 
 filegroup(
@@ -57,6 +60,10 @@ filegroup(
     visibility = ["//crate_universe:__subpackages__"],
 )
 
+MSVC_RUSTC_FLAGS = [
+    "-Ctarget-feature=+crt-static",
+]
+
 rust_library(
     name = "cargo_bazel",
     srcs = glob(
@@ -67,6 +74,12 @@ rust_library(
     compile_data = [":rust_data"],
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_flags = select({
+        "//rust/platform:aarch64-pc-windows-msvc": MSVC_RUSTC_FLAGS,
+        "//rust/platform:i686-pc-windows-msvc": MSVC_RUSTC_FLAGS,
+        "//rust/platform:x86_64-pc-windows-msvc": MSVC_RUSTC_FLAGS,
+        "//conditions:default": [],
+    }),
     # This target embeds additional, stamping related information (see
     # https://docs.bazel.build/versions/main/user-manual.html#workspace_status
     # for more information). Set stamp = -1 to indicate that it should respect
@@ -99,14 +112,14 @@ rust_test(
     crate = ":cargo_bazel",
     data = glob(["test_data/**"]) + [
         "//crate_universe/test_data/serialized_configs",
-        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//cargo:current_cargo_toolchain",
         "@rules_rust//rust/toolchain:current_rustc_files",
     ],
     proc_macro_deps = all_crate_deps(
         proc_macro_dev = True,
     ),
     rustc_env = {
-        "CARGO": "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
+        "CARGO": "$(rootpath @rules_rust//cargo:current_cargo_toolchain)",
         "RUSTC": "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
     },
     # TODO: `crate_universe` currently does not work on Windows.
@@ -129,12 +142,12 @@ rust_test(
     srcs = ["tests/cargo_integration_test.rs"],
     aliases = aliases(),
     data = glob(["test_data/**"]) + [
-        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//cargo:current_cargo_toolchain",
         "@rules_rust//rust/toolchain:current_rustc_files",
     ],
     edition = "2021",
     env = {
-        "CARGO": "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
+        "CARGO": "$(rlocationpath @rules_rust//cargo:current_cargo_toolchain)",
         "RUSTC": "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
     },
     proc_macro_deps = all_crate_deps(

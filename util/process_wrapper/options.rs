@@ -58,7 +58,10 @@ pub(crate) fn options() -> Result<Options, OptionError> {
     let mut stable_status_file_raw = None;
     let mut volatile_status_file_raw = None;
     let mut env_file_raw = None;
+    let mut out_dir_raw = None;
     let mut arg_file_raw = None;
+    let mut bin_arg_file_raw = None;
+    let mut cargo_bin_name = None;
     let mut touch_file = None;
     let mut copy_output_raw = None;
     let mut stdout_file = None;
@@ -76,10 +79,30 @@ pub(crate) fn options() -> Result<Options, OptionError> {
         "File(s) containing environment variables to pass to the child process.",
         &mut env_file_raw,
     );
+    flags.define_flag(
+        "--out-dir",
+        "Path to the build script's output directory, exposed to the child \
+         process as the `OUT_DIR` environment variable (with the action's \
+         working directory prepended). Sourced from a `File`-typed `Args` \
+         entry on the rules_rust side so the value is rewritten by Bazel \
+         path mapping (`--experimental_output_paths=strip`) when the \
+         action advertises `supports-path-mapping`.",
+        &mut out_dir_raw,
+    );
     flags.define_repeated_flag(
         "--arg-file",
         "File(s) containing command line arguments to pass to the child process.",
         &mut arg_file_raw,
+    );
+    flags.define_repeated_flag(
+        "--bin-arg-file",
+        "Files containing BIN=ARG records; an empty BIN applies to every binary.",
+        &mut bin_arg_file_raw,
+    );
+    flags.define_flag(
+        "--cargo-bin-name",
+        "Exact Cargo binary name used to select arguments from --bin-arg-file.",
+        &mut cargo_bin_name,
     );
     flags.define_flag(
         "--touch-file",
@@ -137,7 +160,35 @@ pub(crate) fn options() -> Result<Options, OptionError> {
         .to_str()
         .ok_or_else(|| OptionError::Generic("current directory not utf-8".to_owned()))?
         .to_owned();
-    let subst_mappings = subst_mapping_raw
+    let output_base = {
+        let external = std::path::Path::new(&current_dir).join("external");
+        match std::fs::canonicalize(external) {
+            Ok(canonical) => canonical
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or(&current_dir)
+                .to_owned(),
+            Err(_) => match std::fs::canonicalize(&current_dir) {
+                Ok(canonical) => canonical
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.to_str())
+                    .unwrap_or(&current_dir)
+                    .to_owned(),
+                Err(_) => current_dir.clone(),
+            },
+        }
+    };
+
+    let exec_root = {
+        let workspace_name = std::path::Path::new(&current_dir)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("_main");
+        format!("{}/execroot/{}", output_base, workspace_name)
+    };
+
+    let mut subst_mappings = subst_mapping_raw
         .unwrap_or_default()
         .into_iter()
         .map(|arg| {
@@ -146,6 +197,10 @@ pub(crate) fn options() -> Result<Options, OptionError> {
             })?;
             let v = if val == "${pwd}" {
                 current_dir.as_str()
+            } else if val == "${output_base}" {
+                output_base.as_str()
+            } else if val == "${exec_root}" {
+                exec_root.as_str()
             } else {
                 val
             }
@@ -153,12 +208,52 @@ pub(crate) fn options() -> Result<Options, OptionError> {
             Ok((key.to_owned(), v))
         })
         .collect::<Result<Vec<(String, String)>, OptionError>>()?;
+    if let Some(out_dir) = out_dir_raw.as_deref() {
+        // Expose `--out-dir` as an `${out_dir}` substitution token so
+        // that env values templated by `cargo_build_script_runner` (which
+        // rewrites `$OUT_DIR/...` references in build-script-emitted
+        // env vars to `${pwd}/${out_dir}/...`) resolve to the same path
+        // we use for `OUT_DIR` itself. Sourcing this from `--out-dir`
+        // (a `File`-typed `Args` entry on the rules_rust side) means the
+        // value is rewritten by Bazel path mapping to the
+        // `bazel-out/cfg/bin/...` prefix when the consuming action
+        // advertises `supports-path-mapping`, keeping the env value in
+        // sync with where the file is actually materialized.
+        subst_mappings.push(("out_dir".to_owned(), out_dir.to_owned()));
+    }
     let stable_stamp_mappings =
         stable_status_file_raw.map_or_else(Vec::new, |s| read_stamp_status_to_array(s).unwrap());
     let volatile_stamp_mappings =
         volatile_status_file_raw.map_or_else(Vec::new, |s| read_stamp_status_to_array(s).unwrap());
-    let environment_file_block = env_from_files(env_file_raw.unwrap_or_default())?;
+    let mut environment_file_block = env_from_files(env_file_raw.unwrap_or_default())?;
+    if let Some(out_dir) = out_dir_raw.as_deref() {
+        // `OUT_DIR` is materialized here (rather than in the action's `env`
+        // dict on the rules_rust side) so that the value can flow through
+        // a `File`-typed `Args` entry. Bazel only rewrites `Args`-derived
+        // argv strings under path mapping, so routing the path through
+        // an explicit `--out-dir` arg keeps it correctly mapped to the
+        // `bazel-out/cfg/bin/...` prefix when the action opts into
+        // `supports-path-mapping`.
+        //
+        // Inserting into `environment_file_block` (which subsequently
+        // overrides the inherited process env) makes this take precedence
+        // over any stale `OUT_DIR` Bazel may have set on the action and
+        // lets the existing `${pwd}` substitution in `environment_block`
+        // handle the working-directory prefix.
+        environment_file_block.insert("OUT_DIR".to_owned(), format!("${{pwd}}/{out_dir}"));
+    }
     let mut file_arguments = args_from_file(arg_file_raw.unwrap_or_default())?;
+    if let Some(paths) = bin_arg_file_raw {
+        let name = cargo_bin_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                OptionError::Generic(
+                    "--bin-arg-file requires a nonempty --cargo-bin-name".to_owned(),
+                )
+            })?;
+        file_arguments.extend(select_binary_args(args_from_file(paths)?, name)?);
+    }
     // Process --copy-output
     let copy_output = copy_output_raw
         .map(|co| {
@@ -238,10 +333,25 @@ fn args_from_file(paths: Vec<String>) -> Result<Vec<String>, OptionError> {
         let mut lines = read_file_to_array(path).map_err(|err| {
             OptionError::Generic(format!(
                 "{} while processing args from file paths: {:?}",
-                err, &paths
+                err, paths
             ))
         })?;
         args.append(&mut lines);
+    }
+    Ok(args)
+}
+
+// Keep the selector out of rustc's arguments and preserve the script's ordering.
+// Split only once: linker flags commonly contain additional equals signs.
+fn select_binary_args(records: Vec<String>, name: &str) -> Result<Vec<String>, OptionError> {
+    let mut args = Vec::new();
+    for record in records {
+        let (selector, arg) = record.split_once('=').ok_or_else(|| {
+            OptionError::Generic("binary argument file requires BIN=ARG records".to_owned())
+        })?;
+        if selector.is_empty() || selector == name {
+            args.push(arg.to_owned());
+        }
     }
     Ok(args)
 }
@@ -401,6 +511,43 @@ fn environment_block(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    // https://github.com/bazelbuild/rules_rust/issues/4299
+    #[test]
+    fn binary_args_match_exact_names_and_preserve_order() {
+        let records = [
+            "=-Clink-arg=first",
+            "my-bin=-Clink-arg=${pwd}/${out}/file=with=equals",
+            "my_bin=-Clink-arg=other",
+            "=-Clink-arg=last",
+        ];
+        let args = select_binary_args(records.map(str::to_owned).to_vec(), "my-bin").unwrap();
+        assert_eq!(
+            args,
+            [
+                "-Clink-arg=first",
+                "-Clink-arg=${pwd}/${out}/file=with=equals",
+                "-Clink-arg=last"
+            ]
+        );
+        let args = prepare_args(
+            args,
+            &[
+                ("pwd".to_owned(), "/exec".to_owned()),
+                ("out".to_owned(), "mapped/out".to_owned()),
+            ],
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(args[1], "-Clink-arg=/exec/mapped/out/file=with=equals");
+        assert_eq!(
+            select_binary_args(records.map(str::to_owned).to_vec(), "my_bin").unwrap(),
+            ["-Clink-arg=first", "-Clink-arg=other", "-Clink-arg=last"]
+        );
+        assert!(select_binary_args(vec!["invalid".to_owned()], "my-bin").is_err());
+    }
 
     #[test]
     fn test_enforce_allow_features_flag_user_didnt_say() {

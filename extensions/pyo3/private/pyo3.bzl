@@ -86,7 +86,7 @@ def _py_pyo3_library_impl(ctx):
     extension = crate_info.output
     is_windows = extension.basename.endswith(".dll")
 
-    # https://pyo3.rs/v0.26.0/building-and-distribution#manual-builds
+    # https://pyo3.rs/v0.29.0/building-and-distribution#manual-builds
     #
     # Determine the on-disk and logical Python module layout.
     #
@@ -132,6 +132,8 @@ def _py_pyo3_library_impl(ctx):
 
     stub = None
     if _stubs_enabled(ctx.attr.stubs, toolchain):
+        if ctx.executable.stubgen == None:
+            fail("PyO3 stub generation is enabled but no stub generator was supplied.")
         stub = ctx.actions.declare_file(stub_relpath)
 
         args = ctx.actions.args()
@@ -140,9 +142,10 @@ def _py_pyo3_library_impl(ctx):
         args.add(stub, format = "--output=%s")
         ctx.actions.run(
             mnemonic = "PyO3StubGen",
+            progress_message = "Generating PyO3 stubs for %{label} (PyO3StubGen)",
             outputs = [stub],
             inputs = [ext],
-            executable = ctx.executable._stubgen,
+            executable = ctx.executable.stubgen,
             arguments = [args],
         )
         files.append(stub)
@@ -150,7 +153,10 @@ def _py_pyo3_library_impl(ctx):
     providers = [
         DefaultInfo(
             files = depset([ext]),
-            runfiles = ctx.runfiles(transitive_files = depset(files, transitive = [crate_info.data])),
+            runfiles = ctx.runfiles(
+                files = [ext],
+                transitive_files = depset(files, transitive = [crate_info.data]),
+            ).merge(ctx.attr.extension[DefaultInfo].default_runfiles),
         ),
         PyInfo(
             imports = _get_imports(ctx, ctx.attr.imports),
@@ -216,6 +222,11 @@ py_pyo3_library = rule(
         "module_name": attr.string(
             doc = "A full dotted Python module path implemented by this extension (e.g. `foo.bar`).",
         ),
+        "stubgen": attr.label(
+            doc = "A binary used to generate Python type stubs. Required only when stub generation is enabled.",
+            cfg = "exec",
+            executable = True,
+        ),
         "stubs": attr.int(
             doc = "Whether or not to generate stubs. `-1` will default to the global config, `0` will never generate, and `1` will always generate stubs.",
             default = -1,
@@ -224,12 +235,6 @@ py_pyo3_library = rule(
                 0,
                 1,
             ],
-        ),
-        "_stubgen": attr.label(
-            doc = "A binary used to generate pythons type stubs.",
-            cfg = "exec",
-            executable = True,
-            default = Label("//private:stubgen"),
         ),
     },
     toolchains = [PYO3_TOOLCHAIN],
@@ -245,7 +250,9 @@ def pyo3_extension(
         crate_root = None,
         data = [],
         deps = [],
+        link_deps = [],
         edition = None,
+        lint_config = None,
         imports = [],
         proc_macro_deps = [],
         rustc_env = {},
@@ -279,7 +286,11 @@ def pyo3_extension(
             For more details see [rust_shared_library][rsl].
         deps (list, optional): List of other libraries to be linked to this library target.
             For more details see [rust_shared_library][rsl].
+        link_deps (list, optional): List of other cc_libraries to be linked to this library target.
+            For more details see [rust_shared_library][rsl].
         edition (str, optional): The rust edition to use for this crate. Defaults to the edition specified in the rust_toolchain.
+            For more details see [rust_shared_library][rsl].
+        lint_config (Label, optional): A target providing the lint configuration for the Rust shared library.
             For more details see [rust_shared_library][rsl].
         imports (list, optional): List of import directories to be added to the `PYTHONPATH`.
             For more details see [py_library.imports][pli].
@@ -330,9 +341,10 @@ def pyo3_extension(
         data = data,
         deps = [
             Label("//private:current_rust_pyo3_toolchain"),
-            Label("@rules_python//python/cc:current_py_cc_headers"),
         ] + deps,
+        link_deps = link_deps,
         edition = edition,
+        lint_config = lint_config,
         proc_macro_deps = proc_macro_deps,
         rustc_env = rustc_env,
         rustc_env_files = rustc_env_files,
@@ -345,16 +357,23 @@ def pyo3_extension(
 
     if stubs == None:
         stubs_int = -1
+        stubgen = select({
+            Label("//settings:experimental_stubgen_enabled"): Label("//private:stubgen"),
+            "//conditions:default": None,
+        })
     elif stubs:
         stubs_int = 1
+        stubgen = Label("//private:stubgen")
     else:
         stubs_int = 0
+        stubgen = None
 
     py_pyo3_library(
         name = name,
         extension = name + "_shared",
         compilation_mode = compilation_mode,
         stubs = stubs_int,
+        stubgen = stubgen,
         imports = imports,
         module_name = module_name,
         tags = tags,

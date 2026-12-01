@@ -13,8 +13,8 @@ def rust_wasm_bindgen_action(*, ctx, toolchain, wasm_file, target_output, flags 
     Args:
         ctx (ctx): The rule's context object.
         toolchain (ToolchainInfo): The current `rust_wasm_bindgen_toolchain`.
-        wasm_file (Target): The target representing the `.wasm` file.
-        target_output (str): _description_
+        wasm_file (list of Target): A single-element list containing the target representing the `.wasm` file. The attribute is a `list` because it is behind `wasm_bindgen_transition`.
+        target_output (str): The wasm-bindgen `--target` output type (e.g. `bundler`, `web`, `nodejs`, `no-modules`, `deno`).
         flags (list, optional): Flags to pass to `wasm-bindgen`.
 
     Returns:
@@ -38,14 +38,12 @@ def rust_wasm_bindgen_action(*, ctx, toolchain, wasm_file, target_output, flags 
                         supported_types,
                     ))
 
-            progress_message_label = target.label
             input_file = crate_info.output
         else:
             wasm_files = wasm_file[0][DefaultInfo].files.to_list()
             if len(wasm_files) != 1:
                 fail("Unexpected number of wasm files: {}".format(wasm_files))
 
-            progress_message_label = wasm_files[0].path
             input_file = wasm_files[0]
     else:
         fail("wasm_file is expected to be a transitioned label attr on `{}`. Got `{}`".format(
@@ -77,6 +75,9 @@ def rust_wasm_bindgen_action(*, ctx, toolchain, wasm_file, target_output, flags 
     outputs = [bindgen_wasm_module, snippets] + js_out + ts_out
 
     args = ctx.actions.args()
+    args.add(bindgen_bin.path)
+    args.add(snippets.path)
+    args.add("--")
     args.add("--target", target_output)
     args.add("--out-dir", bindgen_wasm_module.dirname)
     args.add("--out-name", out_name)
@@ -84,11 +85,12 @@ def rust_wasm_bindgen_action(*, ctx, toolchain, wasm_file, target_output, flags 
     args.add(input_file)
 
     ctx.actions.run(
-        executable = bindgen_bin,
+        executable = ctx.executable._process_wrapper,
+        tools = [bindgen_bin],
         inputs = [input_file],
         outputs = outputs,
         mnemonic = "RustWasmBindgen",
-        progress_message = "Generating WebAssembly bindings for {}".format(progress_message_label),
+        progress_message = "Generating WebAssembly bindings for %{label} (RustWasmBindgen)",
         arguments = [args],
         toolchain = str(Label("//:toolchain_type")),
     )
@@ -112,12 +114,15 @@ def _rust_wasm_bindgen_impl(ctx):
         flags = ctx.attr.bindgen_flags,
     )
 
+    wasm_target = ctx.attr.wasm_file[0]
+
     providers = [
         DefaultInfo(
             files = depset(
                 [info.wasm, info.snippets],
                 transitive = [info.js, info.ts],
             ),
+            runfiles = wasm_target[DefaultInfo].default_runfiles,
         ),
         info,
     ]
@@ -176,7 +181,13 @@ WASM_BINDGEN_ATTR = {
         mandatory = True,
     ),
     "_allowlist_function_transition": attr.label(
-        default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        default = Label("@bazel_tools//tools/allowlists/function_transition_allowlist"),
+    ),
+    "_process_wrapper": attr.label(
+        doc = "A process wrapper for ensuring tree artifacts are non-empty.",
+        default = Label("//private:wasm_bindgen_wrapper"),
+        executable = True,
+        cfg = "exec",
     ),
 }
 
@@ -194,6 +205,12 @@ An example of this rule in use can be seen at [@rules_rust//examples/wasm](../ex
         str(Label("//:toolchain_type")),
     ],
 )
+
+def _rlocationpath(file, workspace_name):
+    if file.short_path.startswith("../"):
+        return file.short_path[len("../"):]
+
+    return "{}/{}".format(workspace_name, file.short_path)
 
 def _rust_wasm_bindgen_toolchain_impl(ctx):
     all_test_files = depset()
@@ -222,7 +239,20 @@ def _rust_wasm_bindgen_toolchain_impl(ctx):
 
         all_test_files = depset(transitive = all_depsets)
 
-    return platform_common.ToolchainInfo(
+    make_variables = {}
+    if ctx.executable.wasm_bindgen_cli:
+        make_variables.update({
+            "WASM_BINDGEN_CLI": ctx.executable.wasm_bindgen_cli.path,
+            "WASM_BINDGEN_CLI_RLOCATIONPATH": _rlocationpath(ctx.executable.wasm_bindgen_cli, ctx.workspace_name),
+        })
+    if ctx.executable.wasm_bindgen_test_runner:
+        make_variables.update({
+            "WASM_BINDGEN_TEST_RUNNER": ctx.executable.wasm_bindgen_test_runner.path,
+            "WASM_BINDGEN_TEST_RUNNER_RLOCATIONPATH": _rlocationpath(ctx.executable.wasm_bindgen_test_runner, ctx.workspace_name),
+        })
+    make_variable_info = platform_common.TemplateVariableInfo(make_variables)
+
+    toolchain = platform_common.ToolchainInfo(
         wasm_bindgen_cli = ctx.executable.wasm_bindgen_cli,
         wasm_bindgen_test = ctx.attr.wasm_bindgen_test,
         wasm_bindgen_test_runner = ctx.executable.wasm_bindgen_test_runner,
@@ -232,10 +262,16 @@ def _rust_wasm_bindgen_toolchain_impl(ctx):
         browser_type = ctx.attr.browser_type,
         browser = ctx.executable.browser,
         all_test_files = all_test_files,
+        make_variables = make_variable_info,
 
         # Deprecated
         bindgen = ctx.executable.wasm_bindgen_cli,
     )
+
+    return [
+        toolchain,
+        make_variable_info,
+    ]
 
 rust_wasm_bindgen_toolchain = rule(
     implementation = _rust_wasm_bindgen_toolchain_impl,
@@ -267,6 +303,11 @@ register_toolchains("//my/toolchains:wasm_bindgen_toolchain")
 ```
 
 For additional information, see the [Bazel toolchains documentation][toolchains].
+
+`$(WASM_BINDGEN_CLI)` and `$(WASM_BINDGEN_CLI_RLOCATIONPATH)` and, when
+`wasm_bindgen_test_runner` is set, `$(WASM_BINDGEN_TEST_RUNNER)` and
+`$(WASM_BINDGEN_TEST_RUNNER_RLOCATIONPATH)` are available as Make variables to
+targets which list `@rules_rust_wasm_bindgen//:toolchain_type` in `toolchains`.
 
 [toolchains]: https://docs.bazel.build/versions/master/toolchains.html
 """,

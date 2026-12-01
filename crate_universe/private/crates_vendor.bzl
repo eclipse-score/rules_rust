@@ -1,8 +1,10 @@
 """Rules for vendoring Bazel targets into existing workspaces"""
 
+load("//cargo:cargo_toolchain.bzl", "cargo_version_mismatch", "find_cargo")
 load("//crate_universe/private:generate_utils.bzl", "compile_config", generate_render_config = "render_config")
 load("//crate_universe/private:splicing_utils.bzl", "kebab_case_keys", generate_splicing_config = "splicing_config")
 load("//crate_universe/private:urls.bzl", "CARGO_BAZEL_LABEL")
+load("//rust:defs.bzl", "rust_common")
 load("//rust/platform:triple_mappings.bzl", "SUPPORTED_PLATFORM_TRIPLES")
 
 _UNIX_WRAPPER = """\
@@ -24,32 +26,19 @@ set -euo pipefail
 
 export RUNTIME_PWD="$(pwd)"
 if [[ -z "${{BAZEL_REAL:-}}" ]]; then
-    BAZEL_REAL="$(which bazel || echo 'bazel')"
+    export BAZEL_REAL="$(which bazel || echo 'bazel')"
 fi
 
 _BIN="$(rlocation "{bin}")"
 
-_ENVIRON=()
-_ENVIRON+=(BAZEL_REAL="${{BAZEL_REAL}}")
-_ENVIRON+=(BUILD_WORKSPACE_DIRECTORY="${{BUILD_WORKSPACE_DIRECTORY}}")
-_ENVIRON+=(PATH="${{PATH}}")
-_ENVIRON+=(HTTPS_PROXY="${{HTTPS_PROXY}}")
 {env}
-
-if [[ -n "${{CARGO_BAZEL_DEBUG:-}}" ]]; then
-    _ENVIRON+=(CARGO_BAZEL_DEBUG="${{CARGO_BAZEL_DEBUG}}")
-fi
-
-# Pass on CARGO_REGISTRIES_* and CARGO_REGISTRY*
-while IFS= read -r line; do _ENVIRON+=("${{line}}"); done < <(env | grep ^CARGO_REGISTER)
 
 # The path needs to be preserved to prevent bazel from starting with different
 # startup options (requiring a restart of bazel).
 # If you provide an empty path, bazel starts itself with
 # --default_system_javabase set to the empty string, but if you provide a path,
 # it may set it to a value (eg. "/usr/local/buildtools/java/jdk11").
-exec env - \\
-"${{_ENVIRON[@]}}" \\
+exec env -u OUTPUT_BASE \\
     "${{_BIN}}" \\
     {args} \\
     --nonhermetic-root-bazel-workspace-dir="${{BUILD_WORKSPACE_DIRECTORY}}" \\
@@ -144,13 +133,10 @@ def _sys_runfile_env(ctx, name, file, is_windows):
             name,
         )
 
-    return "\n".join([
-        "export {}=\"$(rlocation \"{}\")\"".format(
-            name,
-            _rlocationpath(file, ctx.workspace_name),
-        ),
-        "_ENVIRON+=({0}=\"${{{0}}}\")".format(name),
-    ])
+    return "export {}=\"$(rlocation \"{}\")\"".format(
+        name,
+        _rlocationpath(file, ctx.workspace_name),
+    )
 
 def _expand_env(value, is_windows):
     if is_windows:
@@ -206,6 +192,8 @@ def _prepare_manifest_path(target):
                 manifest,
                 manifest.short_path,
             ))
+
+        # buildifier: disable=external-path
         return manifest.short_path.replace("../", "${output_base}/external/", 1)
 
     return "${build_workspace_directory}/" + manifest.short_path
@@ -307,7 +295,7 @@ def generate_config_file(
         mode (str): The vendoring mode.
         annotations: Any annotations provided.
         generate_binaries (bool): Whether to generate binaries for the crates.
-        generate_build_scripts (bool): Whether to generate BUILD.bazel files.
+        generate_build_scripts (bool): Whether to generate `cargo_build_script` targets for crates that have build scripts.
         generate_target_compatible_with (bool): DEPRECATED: Moved to `render_config`.
         supported_platform_triples (str): The platform triples to support in
             the generated BUILD.bazel files.
@@ -338,9 +326,7 @@ def generate_config_file(
         if workspace_name != "":
             build_file_base_template = "@{}//{}:BUILD.{{name}}-{{version}}.bazel".format(workspace_name, output_pkg)
         crate_label_template = render_config["crate_label_template"]
-        crate_alias_template = "@{{repository}}//:{{name}}-{{version}}".format(
-            output_pkg,
-        )
+        crate_alias_template = render_config["crate_alias_template"]
 
     # If `workspace_name` is blank (such as when using modules), the `@{}//{}:{{file}}` template would generate
     # a reference like `Label(@//<stuff>)`. This causes issues if the module doing the `crates_vendor`ing is not the root module.
@@ -360,11 +346,15 @@ def generate_config_file(
         "vendor_mode": mode,
     }
 
-    # "crate_label_template" is explicitly supported above in non-local modes
-    excluded_from_key_check = ["crate_label_template", "crate_alias_template"]
+    excluded_from_key_check = [
+        "crate_label_template",
+        "crate_alias_template",
+    ]
 
     for key in updates:
-        if (render_config[key] != default_render_config[key]) and key not in excluded_from_key_check:
+        if key in excluded_from_key_check:
+            continue
+        if render_config[key] != default_render_config[key]:
             if hasattr(ctx, "label"):
                 label = ctx.label
             else:
@@ -400,10 +390,16 @@ def generate_config_file(
 
 def _crates_vendor_impl(ctx):
     toolchain = ctx.toolchains[Label("@rules_rust//rust:toolchain_type")]
+    cargo = find_cargo(ctx, toolchain)
+    if not cargo.cargo:
+        fail("{}: no `cargo_toolchain` is registered for the current platform and the `rust_toolchain` has no `cargo`".format(ctx.label))
+    mismatch = cargo_version_mismatch(cargo.toolchain, toolchain)
+    if mismatch:
+        fail("{}: {}".format(ctx.label, mismatch))
     is_windows = _is_windows(ctx)
 
     environ = [
-        _sys_runfile_env(ctx, "CARGO", toolchain.cargo, is_windows),
+        _sys_runfile_env(ctx, "CARGO", cargo.cargo, is_windows),
         _sys_runfile_env(ctx, "RUSTC", toolchain.rustc, is_windows),
     ]
 
@@ -479,7 +475,10 @@ def _crates_vendor_impl(ctx):
         is_executable = True,
     )
 
-    runfiles = ctx.runfiles(files = cargo_bazel_runfiles, transitive_files = toolchain.all_files)
+    runfiles = ctx.runfiles(
+        files = cargo_bazel_runfiles,
+        transitive_files = depset(transitive = [toolchain.all_files, cargo.files]),
+    )
     if runner.basename.endswith(".sh"):
         runfiles = runfiles.merge(ctx.attr._bash_runfiles[DefaultInfo].default_runfiles)
 
@@ -584,7 +583,7 @@ CRATES_VENDOR_ATTRS = {
     ),
     "splicing_config": attr.string(
         doc = (
-            "The configuration flags to use for splicing Cargo maniests. Use `//crate_universe:defs.bzl\\%rsplicing_config` to " +
+            "The configuration flags to use for splicing Cargo manifests. Use `//crate_universe:defs.bzl\\%splicing_config` to " +
             "generate the value for this field. If unset, the defaults defined there will be used."
         ),
     ),
@@ -679,31 +678,111 @@ call against the generated workspace. The following table describes how to contr
 """,
     attrs = CRATES_VENDOR_ATTRS,
     executable = True,
-    toolchains = ["@rules_rust//rust:toolchain_type"],
+    toolchains = [
+        "@rules_rust//rust:toolchain_type",
+        config_common.toolchain_type(rust_common.cargo_toolchain_type, mandatory = False),
+    ],
 )
 
-def _crates_vendor_remote_repository_impl(repository_ctx):
-    build_file = repository_ctx.path(repository_ctx.attr.build_file)
-    defs_module = repository_ctx.path(repository_ctx.attr.defs_module)
+def _resolve_vendor_files(repository_ctx):
+    """Resolve the (BUILD.bazel, crates.bzl, defs.bzl) paths the hub mirrors.
 
-    repository_ctx.file("BUILD.bazel", repository_ctx.read(build_file))
-    repository_ctx.file("defs.bzl", repository_ctx.read(defs_module))
-    repository_ctx.file("crates.bzl", "")
+    Supports a lean form (just `crates_module`) and a legacy form
+    (`build_file` + `defs_module`, optionally with `crates_module`).
+    Mixing forms is rejected.
+
+    Args:
+        repository_ctx: The repository rule's context.
+
+    Returns:
+        struct: A `struct(build_file, crates_module, defs_module)` of paths.
+    """
+    attr = repository_ctx.attr
+    lean = bool(attr.crates_module) and not (attr.build_file or attr.defs_module)
+    legacy = bool(attr.build_file) or bool(attr.defs_module)
+
+    if lean:
+        crates_module = repository_ctx.path(attr.crates_module)
+        vendor_dir = crates_module.dirname
+        return struct(
+            build_file = vendor_dir.get_child("BUILD.bazel"),
+            crates_module = crates_module,
+            defs_module = vendor_dir.get_child("defs.bzl"),
+        )
+
+    if legacy:
+        if not (attr.build_file and attr.defs_module):
+            fail(
+                "crates_vendor_remote_repository: legacy interface requires both " +
+                "`build_file` and `defs_module`. Prefer the lean form: pass only " +
+                "`crates_module = Label(\":crates.bzl\")` instead.",
+            )
+        build_file = repository_ctx.path(attr.build_file)
+        if attr.crates_module:
+            crates_module = repository_ctx.path(attr.crates_module)
+        else:
+            crates_module = build_file.dirname.get_child("crates.bzl")
+        return struct(
+            build_file = build_file,
+            crates_module = crates_module,
+            defs_module = repository_ctx.path(attr.defs_module),
+        )
+
+    fail(
+        "crates_vendor_remote_repository: must set either `crates_module` (preferred) " +
+        "or both `build_file` and `defs_module` (legacy).",
+    )
+
+def _crates_vendor_remote_repository_impl(repository_ctx):
+    if repository_ctx.attr.contents:
+        contents = repository_ctx.attr.contents
+    else:
+        srcs = _resolve_vendor_files(repository_ctx)
+        contents = {
+            "BUILD.bazel": repository_ctx.read(srcs.build_file),
+            "crates.bzl": repository_ctx.read(srcs.crates_module),
+            "defs.bzl": repository_ctx.read(srcs.defs_module),
+        }
+
+        # Mirror per-alias subpackage `<name>/BUILD.bazel` files so
+        # `@<repo>//<alias>` resolves through the hub. The vendor tree
+        # has them committed next to `crates.bzl`; enumerate the sibling
+        # directories and pull in any that hold a `BUILD.bazel`.
+        for child in srcs.crates_module.dirname.readdir():
+            subpackage_build = child.get_child("BUILD.bazel")
+            if subpackage_build.exists:
+                contents["{}/BUILD.bazel".format(child.basename)] = repository_ctx.read(subpackage_build)
+
+    for path, text in contents.items():
+        repository_ctx.file(path, text)
+
     repository_ctx.file("WORKSPACE.bazel", """workspace(name = "{}")""".format(
         repository_ctx.name,
     ))
+    if hasattr(repository_ctx, "repo_metadata"):
+        return repository_ctx.repo_metadata(reproducible = True)
+    return None
 
 crates_vendor_remote_repository = repository_rule(
-    doc = "Creates a repository paired with `crates_vendor` targets using the `remote` vendor mode.",
+    doc = (
+        "Materializes the crate_universe hub repo. Accepts either a `contents` " +
+        "dict of `{filename: text}` (used by the bzlmod extension, whose " +
+        "scratch outputs aren't addressable as labels) or the vendor-side " +
+        "label attrs (`crates_module`, or legacy `build_file` + `defs_module`)."
+    ),
     implementation = _crates_vendor_remote_repository_impl,
     attrs = {
         "build_file": attr.label(
-            doc = "The BUILD file to use for the root package",
-            mandatory = True,
+            doc = "Legacy: the vendored root `BUILD.bazel`. Pair with `defs_module`.",
+        ),
+        "contents": attr.string_dict(
+            doc = "Hub file contents keyed by relative path. Mutually exclusive with the label attrs.",
+        ),
+        "crates_module": attr.label(
+            doc = "Preferred: a label to the vendored `crates.bzl`; siblings derive from its directory.",
         ),
         "defs_module": attr.label(
-            doc = "The `defs.bzl` file to use in the repository",
-            mandatory = True,
+            doc = "Legacy: the vendored `defs.bzl` re-export shim. Pair with `build_file`.",
         ),
     },
 )

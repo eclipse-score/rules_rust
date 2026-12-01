@@ -17,9 +17,12 @@
 load("//rust/private:common.bzl", "rust_common")
 load("//rust/private:miri_config.bzl", "miri_transition", "rlocationpath")
 load(
+    "//rust/private:pic_utils.bzl",
+    "should_use_pic",
+)
+load(
     "//rust/private:rustc.bzl",
     "miri_collect_libs_from_linker_inputs",
-    "miri_should_use_pic",
 )
 load("//rust/private:utils.bzl", "dedent", "find_cc_toolchain", "find_toolchain")
 
@@ -72,7 +75,13 @@ def _native_runfiles(ctx, crate, dep_info):
 
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
     if cc_toolchain:
-        use_pic = miri_should_use_pic(cc_toolchain, feature_configuration, crate.type, ctx.var["COMPILATION_MODE"])
+        use_pic = should_use_pic(
+            cc_toolchain = cc_toolchain,
+            feature_configuration = feature_configuration,
+            crate_type = crate.type,
+            compilation_mode = ctx.var["COMPILATION_MODE"],
+            toolchain = find_toolchain(ctx),
+        )
         runtime_libs = cc_toolchain.dynamic_runtime_lib(feature_configuration = feature_configuration) if crate.type in ["dylib", "cdylib"] else cc_toolchain.static_runtime_lib(feature_configuration = feature_configuration)
     else:
         use_pic = False

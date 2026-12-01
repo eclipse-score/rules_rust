@@ -1,7 +1,6 @@
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("//rust/private:rust_analyzer.bzl", "rust_analyzer_detect_sysroot")
-load("//rust/private:rustc.bzl", "is_proc_macro_dep", "is_proc_macro_dep_enabled")
 
 # Exported for docs
 exports_files(["providers.bzl"])
@@ -16,6 +15,7 @@ bzl_library(
     srcs = ["@rules_cc//cc:bzl_srcs"],
     deps = [
         "@rules_cc//cc/common",
+        "@rules_cc//cc/common:cc_debug_helper_bzl",
     ],
 )
 
@@ -31,24 +31,6 @@ bzl_library(
         "@bazel_skylib//lib:structs",
         "@bazel_skylib//rules:common_settings",
     ],
-)
-
-# This setting may be used to identify dependencies of proc-macro-s.
-# This feature is only enabled if `is_proc_macro_dep_enabled` is true.
-# Its value controls the BAZEL_RULES_RUST_IS_PROC_MACRO_DEP environment variable
-# made available to the rustc invocation.
-is_proc_macro_dep(
-    name = "is_proc_macro_dep",
-    build_setting_default = False,
-    visibility = ["//visibility:public"],
-)
-
-# This setting enables the feature to identify dependencies of proc-macro-s,
-# see `is_proc_macro_dep`.
-is_proc_macro_dep_enabled(
-    name = "is_proc_macro_dep_enabled",
-    build_setting_default = False,
-    visibility = ["//visibility:public"],
 )
 
 # This build setting is flipped by the Miri transition so the normal Rust
