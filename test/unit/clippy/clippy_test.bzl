@@ -1,8 +1,8 @@
 """Unittest to verify properties of clippy rules"""
 
-load("@bazel_skylib//lib:unittest.bzl", "analysistest")
+load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load("//rust:defs.bzl", "rust_clippy_aspect")
-load("//test/unit:common.bzl", "assert_argv_contains", "assert_argv_contains_prefix_suffix", "assert_list_contains_adjacent_elements")
+load("//test/unit:common.bzl", "assert_argv_contains", "assert_argv_contains_prefix_suffix")
 
 def _find_clippy_action(actions):
     for action in actions:
@@ -31,14 +31,24 @@ def _clippy_aspect_action_has_flag_impl(ctx, flags, *, prefix_suffix_flags = [])
         fail("clippy_checks is only expected to contain 1 file")
 
     # Ensure the arguments to generate the marker file are present in
-    # the clippy action
-    assert_list_contains_adjacent_elements(
+    # the clippy action. Under `--experimental_output_paths=strip`,
+    # Bazel rewrites `File`-typed argv entries to the mapped
+    # `bazel-out/cfg/bin/...` prefix because the action advertises
+    # `supports-path-mapping`.
+    expected_short_path = clippy_checks[0].short_path.lstrip("./")
+    found = False
+    for idx in range(len(clippy_action.argv) - 1):
+        if (
+            clippy_action.argv[idx] == "--touch-file" and
+            clippy_action.argv[idx + 1].startswith("bazel-out/") and
+            clippy_action.argv[idx + 1].endswith(expected_short_path)
+        ):
+            found = True
+            break
+    asserts.true(
         env,
-        clippy_action.argv,
-        [
-            "--touch-file",
-            clippy_checks[0].path,
-        ],
+        found,
+        "Expected `--touch-file bazel-out/cfg/bin/<...>{}` in {}".format(expected_short_path, clippy_action.argv),
     )
 
     return analysistest.end(env)
@@ -83,6 +93,25 @@ def _clippy_aspect_with_explicit_flags_test_impl(ctx):
         _CLIPPY_EXPLICIT_FLAGS + _CLIPPY_INDIVIDUALLY_ADDED_EXPLICIT_FLAGS,
     )
 
+def _clippy_aspect_uses_dep_metadata_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    clippy_action = _find_clippy_action(target.actions)
+    names = [f.basename for f in clippy_action.inputs.to_list()]
+    asserts.true(
+        env,
+        any([n.startswith("libok_library-") and n.endswith(".rmeta") for n in names]),
+        "Expected the dependency's .rmeta in the clippy inputs: {}".format(names),
+    )
+    asserts.false(
+        env,
+        any([n.startswith("libok_library-") and n.endswith(".rlib") for n in names]),
+        "Expected no dependency .rlib in the clippy inputs: {}".format(names),
+    )
+
+    return analysistest.end(env)
+
 def make_clippy_aspect_unittest(impl, **kwargs):
     return analysistest.make(
         impl,
@@ -98,6 +127,13 @@ clippy_aspect_with_explicit_flags_test = make_clippy_aspect_unittest(
     config_settings = {
         str(Label("//rust/settings:clippy_flag")): _CLIPPY_INDIVIDUALLY_ADDED_EXPLICIT_FLAGS,
         str(Label("//rust/settings:clippy_flags")): _CLIPPY_EXPLICIT_FLAGS,
+    },
+)
+
+clippy_aspect_uses_dep_metadata_test = make_clippy_aspect_unittest(
+    _clippy_aspect_uses_dep_metadata_test_impl,
+    config_settings = {
+        str(Label("//rust/settings:pipelined_compilation")): True,
     },
 )
 
@@ -183,6 +219,11 @@ def clippy_test_suite(name):
         target_under_test = Label("//test/clippy:ok_library"),
     )
 
+    clippy_aspect_uses_dep_metadata_test(
+        name = "clippy_aspect_uses_dep_metadata_test",
+        target_under_test = Label("//test/clippy:ok_binary_with_dep"),
+    )
+
     native.test_suite(
         name = name,
         tests = [
@@ -195,5 +236,6 @@ def clippy_test_suite(name):
             ":clippy_aspect_without_clippy_error_format_test",
             ":clippy_aspect_with_clippy_error_format_test",
             ":clippy_aspect_with_output_diagnostics_test",
+            ":clippy_aspect_uses_dep_metadata_test",
         ],
     )

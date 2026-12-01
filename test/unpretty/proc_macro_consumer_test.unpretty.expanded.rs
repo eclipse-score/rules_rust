@@ -1,8 +1,7 @@
 #![feature(prelude_import)]
+extern crate std;
 #[prelude_import]
 use std::prelude::rust_2021::*;
-#[macro_use]
-extern crate std;
 use proc_macro::make_answer;
 
 fn answer() -> u32 { 42 }
@@ -10,7 +9,7 @@ fn answer() -> u32 { 42 }
 extern crate test;
 #[rustc_test_marker = "test_answer_macro"]
 #[doc(hidden)]
-pub const test_answer_macro: test::TestDescAndFn =
+pub static test_answer_macro: test::TestDescAndFn =
     test::TestDescAndFn {
         desc: test::TestDesc {
             name: test::StaticTestName("test_answer_macro"),
@@ -32,10 +31,10 @@ pub const test_answer_macro: test::TestDescAndFn =
 fn test_answer_macro() {
     { ::std::io::_print(format_args!("{0}\n", answer())); };
 }
+extern crate test;
 #[rustc_main]
 #[coverage(off)]
 #[doc(hidden)]
-pub fn main() -> () {
-    extern crate test;
-    test::test_main_static(&[&test_answer_macro])
+pub fn main() -> test::ExitCode {
+    test::test_main_env_args(&[&test_answer_macro])
 }

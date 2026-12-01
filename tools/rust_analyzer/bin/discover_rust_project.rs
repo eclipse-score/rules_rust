@@ -1,10 +1,11 @@
 //! Binary used for automatic Rust workspace discovery by `rust-analyzer`.
 //! See [rust-analyzer documentation][rd] for a thorough description of this interface.
-//! [rd]: <https://rust-analyzer.github.io/manual.html#rust-analyzer.workspace.discoverConfig>.
+//! [rd]: <https://rust-analyzer.github.io/book/configuration.html#workspace.discoverConfig>.
 
 use std::{
     env,
     io::{self, Write},
+    process,
 };
 
 use anyhow::Context;
@@ -12,7 +13,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
 use env_logger::{fmt::Formatter, Target, WriteStyle};
 use gen_rust_project_lib::{
-    bazel_info, generate_rust_project, DiscoverProject, RustAnalyzerArg, BUILD_FILE_NAMES,
+    bazel_info, discovery_query, generate_rust_project, install_dir, query_targets, user_config,
+    write_target_pattern_file, DiscoverProject, RemoveOnDrop, RustAnalyzerArg, BUILD_FILE_NAMES,
     WORKSPACE_ROOT_FILE_NAMES,
 };
 use log::{LevelFilter, Record};
@@ -42,21 +44,69 @@ fn project_discovery() -> anyhow::Result<DiscoverProject<'static>> {
         rust_analyzer_argument,
     } = Config::parse()?;
 
+    // Per-user toggles live in `<launcher_dir>/user_config.json` so
+    // the rendered `discoverConfig.command` stays identical for every
+    // developer.
+    let user = user_config::load(&install_dir()?);
+    log::info!(
+        "user config: per_package_workspaces={} root_target_query={:?}",
+        user.per_package_workspaces,
+        user.root_target_query
+    );
+
     log::info!("got rust-analyzer argument: {rust_analyzer_argument:?}");
 
-    let ra_arg = match rust_analyzer_argument {
-        Some(ra_arg) => ra_arg,
-        None => RustAnalyzerArg::Buildfile(find_workspace_root_file(&workspace)?),
+    // Whole-workspace mode ignores the RA-provided arg — the `{arg}`
+    // template stays in the command for shape-parity with the
+    // per-package case.
+    let ra_arg = if user.per_package_workspaces {
+        match rust_analyzer_argument {
+            Some(ra_arg) => ra_arg,
+            None => RustAnalyzerArg::Buildfile(find_workspace_root_file(&workspace)?),
+        }
+    } else {
+        RustAnalyzerArg::Buildfile(find_workspace_root_file(&workspace)?)
     };
 
-    let rules_rust_name = env!("ASPECT_REPOSITORY");
+    // `ASPECT_REPOSITORY` is empty when discover was built inside
+    // rules_rust itself — that produces `//rust:defs.bzl`, only valid
+    // when the outer bazel invocation is IN rules_rust. Fall back to
+    // the apparent `@rules_rust` name so a discover binary shipped to
+    // a downstream workspace still resolves the aspect.
+    let rules_rust_name = match env!("ASPECT_REPOSITORY") {
+        "" => "@rules_rust",
+        other => other,
+    };
 
     log::info!("resolved rust-analyzer argument: {ra_arg:?}");
 
-    let (buildfile, targets) = ra_arg.into_target_details(&workspace)?;
+    let (per_call_buildfile, targets) = ra_arg.into_target_details(&workspace)?;
 
-    log::debug!("got buildfile: {buildfile}");
-    log::debug!("got targets: {targets}");
+    // RA's `add_discovered_project_from_command` dedupes by
+    // buildfile — a match UPDATES, a new one PUSHES. Always report
+    // the workspace-root buildfile so per-package calls update the
+    // single Bazel-project entry instead of accumulating (each new
+    // workspace costs a proc-macro server, ~200-800 MB).
+    let buildfile = find_workspace_root_file(&workspace)?;
+
+    log::debug!(
+        "reporting workspace-root buildfile {buildfile} \
+         (per-call resolved to {per_call_buildfile}, targets {targets})"
+    );
+
+    // Query instead of building the pattern so `manual` targets are kept.
+    let query = discovery_query(&targets, user.root_target_query.as_deref());
+    let labels = query_targets(
+        &bazel,
+        &workspace,
+        &output_base,
+        &bazel_startup_options,
+        &query,
+    )?;
+    let target_file = output_base.join(format!("rules_rust_ra_targets_{}.txt", process::id()));
+    let _target_file_cleanup = RemoveOnDrop(target_file.clone());
+    let mut build_args = bazel_args;
+    build_args.extend(write_target_pattern_file(&target_file, &labels)?);
 
     // Use the generated files to print the rust-project.json.
     let project = generate_rust_project(
@@ -65,9 +115,9 @@ fn project_discovery() -> anyhow::Result<DiscoverProject<'static>> {
         &workspace,
         &execution_root,
         &bazel_startup_options,
-        &bazel_args,
+        &build_args,
         rules_rust_name,
-        &[targets],
+        &[],
     )?;
 
     Ok(DiscoverProject::Finished { buildfile, project })
@@ -83,7 +133,25 @@ where
     writeln!(writer, "")
 }
 
+/// Publish per-install state via env vars the library reads.
+/// `dirname(current_exe())` is the launcher dir (setup copies this
+/// binary into it). Pre-set values win so users and tests can override.
+fn self_locate_config() -> anyhow::Result<()> {
+    let launcher_dir = gen_rust_project_lib::install_dir()?;
+    for (name, path) in [
+        ("RULES_RUST_RA_LAUNCHER_DIR", launcher_dir.clone()),
+        ("RULES_RUST_RA_CACHE_DIR", launcher_dir.join("cache")),
+    ] {
+        if env::var_os(name).is_none() {
+            env::set_var(name, path.as_str());
+        }
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
+    self_locate_config()?;
+
     let log_format_fn = |fmt: &mut Formatter, rec: &Record| {
         let message = rec.args();
         let discovery = DiscoverProject::Progress { message };

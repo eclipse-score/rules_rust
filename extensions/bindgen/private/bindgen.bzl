@@ -20,6 +20,7 @@ load(
     "CPP_COMPILE_ACTION_NAME",
 )
 load("@rules_cc//cc:defs.bzl", "CcInfo", "cc_library")
+load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_rust//rust:defs.bzl", "rust_library")
 load("@rules_rust//rust:rust_common.bzl", "BuildInfo")
@@ -77,12 +78,15 @@ def rust_bindgen_library(
     for shared in (
         "target_compatible_with",
         "exec_compatible_with",
+        "compatible_with",
+        "restricted_to",
     ):
         if shared in kwargs:
             bindgen_kwargs.update({shared: kwargs[shared]})
+    merge_cc_lib_objects_into_rlib = True
     if "merge_cc_lib_objects_into_rlib" in kwargs:
-        bindgen_kwargs.update({"merge_cc_lib_objects_into_rlib": kwargs["merge_cc_lib_objects_into_rlib"]})
-        kwargs.pop("merge_cc_lib_objects_into_rlib")
+        merge_cc_lib_objects_into_rlib = kwargs.pop("merge_cc_lib_objects_into_rlib")
+        bindgen_kwargs.update({"merge_cc_lib_objects_into_rlib": merge_cc_lib_objects_into_rlib})
 
     rust_bindgen(
         name = name + "__bindgen",
@@ -102,6 +106,10 @@ def rust_bindgen_library(
     if "deps" in kwargs:
         kwargs.pop("deps")
 
+    link_deps = kwargs.get("link_deps") or []
+    if "link_deps" in kwargs:
+        kwargs.pop("link_deps")
+
     if wrap_static_fns:
         native.filegroup(
             name = name + "__bindgen_c_thunks",
@@ -115,10 +123,26 @@ def rust_bindgen_library(
             deps = [cc_lib],
         )
 
+    # With `merge_cc_lib_objects_into_rlib` the bindgen target links `cc_lib`
+    # into the rlib via a `BuildInfo` provider carrying `-lstatic=`/`-Lnative=`
+    # flags, and deliberately withholds `cc_lib`'s libraries from its `CcInfo`
+    # so nothing downstream links them twice.  `link_deps` keeps only `CcInfo`,
+    # so routing it there would drop the objects entirely; it has to stay in
+    # `deps`.  Without the flag it provides a plain `CcInfo` and belongs in
+    # `link_deps`, as does the `cc_library` of static fn thunks.
+    if merge_cc_lib_objects_into_rlib:
+        deps = deps + [":" + name + "__bindgen"]
+    else:
+        link_deps = link_deps + [":" + name + "__bindgen"]
+
+    if wrap_static_fns:
+        link_deps = link_deps + [":" + name + "__bindgen_c_thunks_library"]
+
     rust_library(
         name = name,
         srcs = [name + "__bindgen.rs"],
-        deps = deps + [":" + name + "__bindgen"] + ([":" + name + "__bindgen_c_thunks_library"] if wrap_static_fns else []),
+        deps = deps,
+        link_deps = link_deps,
         tags = tags,
         **kwargs
     )
@@ -156,9 +180,13 @@ def _generate_cc_link_build_info(ctx, cc_lib):
                 rustc_flags.append("-lstatic={}".format(get_lib_name_default(lib.pic_static_library)))
                 linker_search_paths.append(lib.pic_static_library.dirname)
                 compile_data.append(lib.pic_static_library)
+            elif lib.dynamic_library:
+                rustc_flags.append("-ldylib={}".format(get_lib_name_default(lib.dynamic_library)))
+                linker_search_paths.append(lib.dynamic_library.dirname)
+                compile_data.append(lib.dynamic_library)
 
     if not compile_data:
-        fail("No static libraries found in {}".format(
+        fail("No static or dynamic libraries found in {}".format(
             cc_lib.label,
         ))
 
@@ -243,7 +271,21 @@ def _rust_bindgen_impl(ctx):
     args.add_all(ctx.attr.bindgen_flags)
 
     rust_toolchain = ctx.toolchains[Label("@rules_rust//rust:toolchain_type")]
-    if "--rust-edition" not in [f.split("=")[0] for f in ctx.attr.bindgen_flags]:
+    user_flags = [f.split("=")[0] for f in ctx.attr.bindgen_flags]
+
+    # Ignore `nightly` or `beta` versions (`version_semver` is `None` for channel labels).
+    version_semver = getattr(rust_toolchain, "version_semver", None)
+    if version_semver:
+        # Pass `--rust-target` so bindgen knows the actual toolchain version.
+        # Without this, bindgen defaults to it's built-in `LATEST_STABLE_RUST`
+        # which may be older than the actual toolchain version and would
+        # reject newer editions (e.g. edition 2024 requires `rust-target >= 1.85.0`).
+        # bindgen only accepts `MAJOR.MINOR[.PATCH]`, so drop any pre-release
+        # (`-nightly`) or build-metadata (`+...`) part of the version.
+        if "--rust-target" not in user_flags:
+            args.add("--rust-target=%d.%d.%d" % (version_semver.major, version_semver.minor, version_semver.patch))
+
+    if "--rust-edition" not in user_flags:
         args.add("--rust-edition=%s" % rust_toolchain.default_edition)
 
     args.add(header)
@@ -274,6 +316,14 @@ def _rust_bindgen_impl(ctx):
     # Configure Clang Arguments
     args.add("--")
 
+    # Ignore unknown warning options from the CC toolchain (e.g., GCC-specific flags)
+    args.add("-Wno-unknown-warning-option")
+
+    # The CC toolchain's flags are written for its own language mode.  bindgen
+    # parses headers as C, where flags like -nostdinc++ do nothing, so clang
+    # warns about each one and buries the real output.
+    args.add("-Wno-unused-command-line-argument")
+
     resource_dir = _get_resource_dir(cc_toolchain)
     if resource_dir:
         args.add("-resource-dir=%s" % resource_dir)
@@ -303,13 +353,15 @@ def _rust_bindgen_impl(ctx):
     # Ideally we could depend on a more specific toolchain, requesting one which is specifically clang via some constraint.
     # Unfortunately, we can't currently rely on this, so instead we filter only to flags we know clang supports.
     # We can add extra flags here as needed.
-    # Flags in this tuple accept a parameter in the same argument (`-Ipath`, `--target=T`) or separately (`-I path`).
+    # Flags in this tuple accept a parameter in the same argument (`-Ipath`, `--target=T`) or separately (`-I path`, `-target T`).
     param_flags_known_to_clang = (
         "-I",
         "-iquote",
+        "-idirafter",
         "-isystem",
         "--sysroot",
         "--gcc-toolchain",
+        "-target",
         "--target",
         "-W",
         "--system-header-prefix",
@@ -326,6 +378,17 @@ def _rust_bindgen_impl(ctx):
         "-nostdinc++",
         "-nostdlib++",
         "-nostdlibinc",
+    )
+
+    # Flags in this tuple are matched by prefix and never accept a parameter, neither in the same
+    # argument nor in a separate one (`-O`, `-O2`, `-Og`). They deliberately don't live in
+    # `param_flags_known_to_clang`, as an exact match there would consume the following argument.
+    paramless_prefix_flags_known_to_clang = (
+        # Optimization level affects the macros Clang predefines, so dropping it makes bindgen parse
+        # headers differently than the rest of the build. This causes problems with, for example,
+        # glibc's FORTIFY_SOURCE, which requires optimization and warns if `__OPTIMIZE__` is not
+        # defined.
+        "-O",
     )
 
     # Some forks of Clang, such as Apple's, define additional `-Xclang` flags that upstream Clang
@@ -349,9 +412,13 @@ def _rust_bindgen_impl(ctx):
         # The cc_toolchain merged these flags into its returned flags - don't strip these out.
         if arg in ctx.attr.clang_flags:
             args.add(arg)
+            if arg in param_flags_known_to_clang:
+                open_arg = True
             continue
 
-        if not arg.startswith(param_flags_known_to_clang) and not arg in paramless_flags_known_to_clang:
+        if (not arg.startswith(param_flags_known_to_clang) and
+            not arg in paramless_flags_known_to_clang and
+            not arg.startswith(paramless_prefix_flags_known_to_clang)):
             continue
 
         if arg == "-Xclang" and idx + 1 < len(compile_flags) and compile_flags[idx + 1] in xclang_flags_to_strip:
@@ -391,13 +458,11 @@ def _rust_bindgen_impl(ctx):
         ),
         outputs = [output] + ([c_output] if wrap_static_fns else []),
         mnemonic = "RustBindgen",
-        progress_message = "Generating bindings for {}..".format(header.path),
+        progress_message = "Generating bindings for %{label} (RustBindgen)",
         env = env,
         arguments = [args],
         tools = tools,
-        # ctx.actions.run now require (through a buildifier check) that we
-        # specify this
-        toolchain = None,
+        toolchain = "@rules_rust_bindgen//:toolchain_type",
     )
 
     if ctx.attr.merge_cc_lib_objects_into_rlib:
@@ -470,18 +535,42 @@ rust_bindgen = rule(
         config_common.toolchain_type("//:toolchain_type"),
         config_common.toolchain_type("@rules_rust//rust:toolchain_type"),
         config_common.toolchain_type("@rules_rust//rust/rustfmt:toolchain_type", mandatory = False),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type"),
-    ],
+    ] + use_cc_toolchain(),
 )
 
+def _rlocationpath(file, workspace_name):
+    if file.short_path.startswith("../"):
+        return file.short_path[len("../"):]
+
+    return "{}/{}".format(workspace_name, file.short_path)
+
 def _rust_bindgen_toolchain_impl(ctx):
-    return platform_common.ToolchainInfo(
+    make_variables = {}
+    if ctx.executable.bindgen:
+        make_variables.update({
+            "BINDGEN": ctx.executable.bindgen.path,
+            "BINDGEN_RLOCATIONPATH": _rlocationpath(ctx.executable.bindgen, ctx.workspace_name),
+        })
+    if ctx.executable.clang:
+        make_variables.update({
+            "CLANG": ctx.executable.clang.path,
+            "CLANG_RLOCATIONPATH": _rlocationpath(ctx.executable.clang, ctx.workspace_name),
+        })
+    make_variable_info = platform_common.TemplateVariableInfo(make_variables)
+
+    toolchain = platform_common.ToolchainInfo(
         bindgen = ctx.executable.bindgen,
         clang = ctx.executable.clang,
         libclang = ctx.attr.libclang,
         libstdcxx = ctx.attr.libstdcxx,
         default_rustfmt = ctx.attr.default_rustfmt,
+        make_variables = make_variable_info,
     )
+
+    return [
+        toolchain,
+        make_variable_info,
+    ]
 
 rust_bindgen_toolchain = rule(
     _rust_bindgen_toolchain_impl,
@@ -489,8 +578,8 @@ rust_bindgen_toolchain = rule(
 The tools required for the `rust_bindgen` rule.
 
 This rule depends on the [`bindgen`](https://crates.io/crates/bindgen) binary crate, and it
-in turn depends on both a clang binary and the clang library. To obtain these dependencies,
-`rust_bindgen_dependencies` imports bindgen and its dependencies.
+in turn depends on both a clang binary and the clang library. These dependencies are provided
+by the `@rules_rust_bindgen` module extension when using Bzlmod.
 
 ```python
 load("@rules_rust_bindgen//:defs.bzl", "rust_bindgen_toolchain")
@@ -512,6 +601,10 @@ toolchain(
 
 This toolchain will then need to be registered in the current `WORKSPACE`.
 For additional information, see the [Bazel toolchains documentation](https://docs.bazel.build/versions/master/toolchains.html).
+
+`$(BINDGEN)` and `$(BINDGEN_RLOCATIONPATH)` and, when `clang` is set, `$(CLANG)`
+and `$(CLANG_RLOCATIONPATH)` are available as Make variables to targets which
+list `@rules_rust_bindgen//:toolchain_type` in `toolchains`.
 """,
     attrs = {
         "bindgen": attr.label(

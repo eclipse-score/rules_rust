@@ -29,7 +29,7 @@ pub(crate) use target_compatible_with::*;
 pub(crate) enum Starlark {
     Load(Load),
     Package(Package),
-    PackageInfo(PackageInfo),
+    PackageMetadata(PackageMetadata),
     License(License),
     ExportsFiles(ExportsFiles),
     Filegroup(Filegroup),
@@ -57,17 +57,21 @@ pub(crate) struct Package {
     pub(crate) default_visibility: Set<String>,
 }
 
-pub(crate) struct PackageInfo {
+/// A `package_metadata` target of the `package_metadata` module.
+pub(crate) struct PackageMetadata {
     pub(crate) name: String,
-    pub(crate) package_name: String,
-    pub(crate) package_url: String,
-    pub(crate) package_version: String,
+    /// The package URL, `pkg:cargo/<name>@<version>`, as SBOM tools identify it.
+    pub(crate) purl: String,
+    /// Labels of the package's attributes, such as its `license`.
+    pub(crate) attributes: Set<String>,
 }
 
+/// A `license` attribute of the `package_metadata` module: one license kind
+/// and, when the crate ships it, the license text.
 pub(crate) struct License {
     pub(crate) name: String,
-    pub(crate) license_kinds: Set<String>,
-    pub(crate) license_text: String,
+    pub(crate) kind: String,
+    pub(crate) text: String,
 }
 
 pub(crate) struct ExportsFiles {
@@ -82,11 +86,12 @@ pub(crate) struct Filegroup {
     pub(crate) srcs: Glob,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Alias {
     pub(crate) rule: String,
     pub(crate) name: String,
     pub(crate) actual: Label,
+    pub(crate) deprecation: Option<String>,
     pub(crate) tags: Set<String>,
 }
 
@@ -98,8 +103,12 @@ pub(crate) struct CargoBuildScript {
     pub(crate) aliases: SelectDict<Label, String>,
     #[serde(skip_serializing_if = "SelectDict::is_empty")]
     pub(crate) build_script_env: SelectDict<String, String>,
+    #[serde(skip_serializing_if = "SelectSet::is_empty")]
+    pub(crate) build_script_env_files: SelectSet<String>,
     #[serde(skip_serializing_if = "Data::is_empty")]
     pub(crate) compile_data: Data,
+    #[serde(skip_serializing_if = "SelectDict::is_empty")]
+    pub(crate) exec_properties: SelectDict<String, String>,
     #[serde(skip_serializing_if = "SelectSet::is_empty")]
     pub(crate) crate_features: SelectSet<String>,
     pub(crate) crate_name: String,
@@ -109,6 +118,9 @@ pub(crate) struct CargoBuildScript {
     pub(crate) data: Data,
     #[serde(skip_serializing_if = "SelectSet::is_empty")]
     pub(crate) deps: SelectSet<Label>,
+    // Skip emitting when value matches the rule default (`True`).
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub(crate) emit_warnings: bool,
     #[serde(skip_serializing_if = "SelectSet::is_empty")]
     pub(crate) link_deps: SelectSet<Label>,
     pub(crate) edition: String,
@@ -137,6 +149,8 @@ pub(crate) struct CargoBuildScript {
     pub(crate) toolchains: Set<Label>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) use_default_shell_env: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) use_cc_toolchain: Option<i32>,
     pub(crate) version: String,
     pub(crate) visibility: Set<String>,
 }
@@ -168,6 +182,8 @@ pub(crate) struct RustLibrary {
     pub(crate) deps: SelectSet<Label>,
     #[serde(skip_serializing_if = "SelectSet::is_empty")]
     pub(crate) proc_macro_deps: SelectSet<Label>,
+    #[serde(skip_serializing_if = "SelectSet::is_empty")]
+    pub(crate) link_deps: SelectSet<Label>,
     #[serde(skip_serializing_if = "SelectDict::is_empty")]
     pub(crate) aliases: SelectDict<Label, String>,
     #[serde(flatten)]
@@ -183,6 +199,8 @@ pub(crate) struct RustBinary {
     pub(crate) deps: SelectSet<Label>,
     #[serde(skip_serializing_if = "SelectSet::is_empty")]
     pub(crate) proc_macro_deps: SelectSet<Label>,
+    #[serde(skip_serializing_if = "SelectSet::is_empty")]
+    pub(crate) link_deps: SelectSet<Label>,
     #[serde(skip_serializing_if = "SelectDict::is_empty")]
     pub(crate) aliases: SelectDict<Label, String>,
     #[serde(flatten)]
@@ -253,6 +271,8 @@ impl Serialize for Alias {
         struct AliasInner<'a> {
             pub(crate) name: &'a String,
             pub(crate) actual: &'a Label,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub(crate) deprecation: &'a Option<String>,
             pub(crate) tags: &'a Set<String>,
         }
 
@@ -261,6 +281,7 @@ impl Serialize for Alias {
             AliasInner {
                 name: &self.name,
                 actual: &self.actual,
+                deprecation: &self.deprecation,
                 tags: &self.tags,
             },
         )
