@@ -4,15 +4,18 @@ on:
   workflow_dispatch:
   pull_request:
     branches:
-      - main
+      - score_main
     paths:
       - version.bzl
       - .github/workflows/release.yaml
   push:
     branches:
-      - main
+      - score_main
     paths:
       - version.bzl
+
+permissions:
+  contents: read
 
 defaults:
   run:
@@ -27,9 +30,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure release does not already exist
-        if: startsWith(github.ref, 'refs/heads/main')
+        if: github.ref == 'refs/heads/score_main'
         run: |
-          git fetch origin &> /dev/null
+          git fetch origin --tags
           version="$(grep 'VERSION =' ${{ github.workspace }}/version.bzl | sed 's/VERSION = "//' | sed 's/"//')"
           if [[ -n "$(git tag -l ${version})" ]]; then
             echo "A release '${version}' already exists." >&2
@@ -137,7 +140,7 @@ jobs:
       - name: Detect the current version
         id: version
         run: |
-          version="$(grep 'VERSION =' ${{ github.workspace }}/version.bzl | grep -o '[[:digit:].]\+')"
+          version="$(sed -n 's/^VERSION = "\([^"]*\)"$/\1/p' "${{ github.workspace }}/version.bzl")"
           echo "RELEASE_VERSION=${version}" >> $GITHUB_ENV
           echo "release_version=${version}" >> $GITHUB_OUTPUT
       - name: Comment out module overrides in .bazelrc files
@@ -176,7 +179,7 @@ jobs:
         env:
           CARGO_BAZEL_GENERATOR_URL: file://${{ github.workspace }}/crate_universe/target/artifacts/x86_64-unknown-linux-gnu/cargo-bazel
           ARTIFACTS_DIR: ${{ github.workspace }}/crate_universe/target/artifacts
-          URL_PREFIX: https://github.com/${{ github.repository_owner }}/rules_rust/releases/download/${{ env.RELEASE_VERSION }}
+          URL_PREFIX: https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_VERSION }}
 
       # Upload the archive for review in PRs or manual recovery if release fails
       - uses: actions/upload-artifact@v4
@@ -185,9 +188,11 @@ jobs:
           path: ${{ github.workspace }}/.github/rules_rust.tar.gz
           if-no-files-found: error
   release:
-    if: startsWith(github.ref, 'refs/heads/main')
+    if: github.ref == 'refs/heads/score_main'
     needs: [archive]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -202,9 +207,10 @@ jobs:
           # Generate the release notes
           sed 's#{version}#${{ env.RELEASE_VERSION }}#g' ${{ github.workspace }}/.github/release_notes.template \
           | sed 's#{sha256_base64}#${{ env.ARCHIVE_SHA256_BASE64 }}#g' \
+          | sed 's#{repository}#${{ github.repository }}#g' \
           > ${{ github.workspace }}/.github/release_notes.txt
       - name: Create release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         id: rules_rust_release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -212,7 +218,7 @@ jobs:
           generate_release_notes: true
           tag_name: ${{ env.RELEASE_VERSION }}
           body_path: ${{ github.workspace }}/.github/release_notes.txt
-          target_commitish: ${{ github.base_ref }}
+          target_commitish: ${{ github.sha }}
 
       - name: "Upload the rules archive"
         uses: actions/upload-release-asset@v1
